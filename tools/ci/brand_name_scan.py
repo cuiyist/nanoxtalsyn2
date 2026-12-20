@@ -69,6 +69,8 @@ FIGURE_AVIF_STRIPE_TRAILER_SHA = '1ea90c722257605a457ff6f6be0b37ff44565dae3f9e46
 FIGURE_THREE_STRIPE_HEADER = b'// Fixed scoped figure router: three hosts, compact digest stripe.\nconst groups='
 FIGURE_THREE_STRIPE_TRAILER_BYTES = 712
 FIGURE_THREE_STRIPE_TRAILER_SHA = 'cb85b349804d0ca042e211997e8474cad6665e0ad4eccef8ada31e8e3c1f0864'
+FIGURE_COPY_HEADER = b'// Fixed scoped figure router: exact copies, compact digest stripe.\nconst groups='
+FIGURE_COPY_PATH = re.compile(r'assets/(?:chen2018ami|murray1993-figures|nak2017-figures|selected-evidence|paper-figures)/(?:[A-Za-z0-9_-][A-Za-z0-9._-]*/)*[A-Za-z0-9_-][A-Za-z0-9._-]*\.png',re.ASCII)
 FIGURE_STRIPE_PATH = re.compile(r'assets/(?:paper-reviews|figures|source-figures)/(?:[A-Za-z0-9_-][A-Za-z0-9._-]*/)*'
                                 r'[A-Za-z0-9_-][A-Za-z0-9._-]*\.(?:png|jpe?g|webp|svg)\Z',re.I|re.ASCII)
 PACKED_READER_SCHEMA = 'nanoxtalsyn-reader-json-transport/1'
@@ -468,12 +470,15 @@ def figure_route_stripe(relative, raw):
     """Independently unpack the bounded routing metadata for the ordinary complete N6 scan."""
     mixed=raw.startswith(FIGURE_AVIF_STRIPE_HEADER)
     three=raw.startswith(FIGURE_THREE_STRIPE_HEADER)
-    if not (three or mixed or raw.startswith(FIGURE_STRIPE_HEADER)):
+    copies=raw.startswith(FIGURE_COPY_HEADER)
+    if not (copies or three or mixed or raw.startswith(FIGURE_STRIPE_HEADER)):
         return None
     start,trailer_length,trailer_sha=(FIGURE_AVIF_STRIPE_HEADER, FIGURE_AVIF_STRIPE_TRAILER_BYTES, FIGURE_AVIF_STRIPE_TRAILER_SHA
                                      ) if mixed else (FIGURE_STRIPE_HEADER, FIGURE_STRIPE_TRAILER_BYTES, FIGURE_STRIPE_TRAILER_SHA)
     if three:
         start,trailer_length,trailer_sha=FIGURE_THREE_STRIPE_HEADER,FIGURE_THREE_STRIPE_TRAILER_BYTES,FIGURE_THREE_STRIPE_TRAILER_SHA
+    if copies:
+        start,trailer_length,trailer_sha=FIGURE_COPY_HEADER,807,'38bb6a752c305dd9d14ee39de8aedd11be91216486d276d5848fe63cf142ebf9'
     need(relative=='figure-delivery-index.mjs' and len(raw)<5_000_000 and
          digest(raw[-trailer_length:])==trailer_sha and raw.count(FIGURE_STRIPE_SEPARATOR)==1,
          'Unknown figure route digest stripe scope, size or loader')
@@ -495,16 +500,21 @@ def figure_route_stripe(relative, raw):
             need(type(entry) is list and len(entry)==2,'Invalid scoped figure entry shape')
             leaf,flag=entry
             need(type(leaf) is str and leaf>prior_leaf and '/' not in leaf and type(flag) is int and
-                 flag in (range(4) if mixed else {0,1,2,3,4,6} if three else {0,1}) and i+32<=len(digests),
+                 flag in ({0,1,2,3,4,6,9,12,17,19,20,22,25,28} if copies else range(4) if mixed else {0,1,2,3,4,6} if three else {0,1}) and i+32<=len(digests),
                  'Unsorted figure entry or invalid delivery destination')
             prior_leaf=leaf; original=prefix+leaf
-            need(original not in out and FIGURE_STRIPE_PATH.fullmatch(original) is not None,'Duplicate or out-of-scope exact figure path')
-            need(not flag&4 or original.startswith('assets/paper-reviews/'),'Third mirror only hosts paper-review figures')
+            need(original not in out and (FIGURE_STRIPE_PATH.fullmatch(original) is not None or (flag&8 and FIGURE_COPY_PATH.fullmatch(original) is not None)),'Duplicate or out-of-scope exact figure path')
+            if copies:
+                need(not original.startswith('assets/paper-reviews/source-mirror/') and
+                     bool(flag&16)==(bool(flag&5) and not original.startswith('assets/paper-reviews/')) and
+                     (not flag&8 or original.endswith('.png')),'Invalid exact delivery alias')
+            need(not flag&4 or flag&16 or original.startswith('assets/paper-reviews/'),'Third mirror only hosts paper-review figures')
             vector=original.lower().endswith('.svg')
             need(not (vector and flag&2),'An unchanged vector cannot request a raster codec')
             avif+=int(bool(flag&2))
             overflow+=int(bool(flag&4))
-            dest=original if vector else original.rsplit('.',1)[0]+('.avif' if flag&2 else '.webp')
+            dest=original if vector or flag&8 else original.rsplit('.',1)[0]+('.avif' if flag&2 else '.webp')
+            if flag&16:dest='assets/paper-reviews/source-mirror/'+dest[7:]
             out[original]=['mirror3' if flag&4 else 'mirror' if flag&1 else 'main',dest,digests[i:i+32].hex()];i+=32
     need(i==len(digests),'Figure route digest count differs from route coverage')
     need(not mixed or avif>0,'Mixed scoped figure stripe must name an AVIF asset')
@@ -786,6 +796,42 @@ def published_binding(args, manifest):
     return {key: pin(getattr(args, key)) for key in values}
 
 
+def compact_intake_scope(stage, built):
+    """Return the main-Site intake and, for a split delivery, its handoff digest.
+
+    Transport counts every pin, including exact originals on the figure hosts.
+    Only paths on the main Site belong in its HTTP request list. The ordinary
+    verifier reopens the complete transport and rechecks that exact partition.
+    """
+    delivery = stage.get('compact_transport', {}).get('intake_delivery')
+    paths = stage.get('compact_intake_verification_paths')
+    if delivery is None:
+        need(not paths, 'Unbound compact intake')
+        return set(), None
+    need(isinstance(delivery, dict) and isinstance(paths, list) and paths,
+         'Compact intake needs the verified delivery scope')
+    primary = {canonical(path) for path in paths}
+    moved = delivery.get('verified_by_mirror', {})
+    total = delivery.get('intake_files')
+    need(isinstance(moved, dict) and type(total) is int and len(primary) == len(paths)
+         and primary <= set(built) and len(primary) + len(moved) == total,
+         'Compact intake paths differ from the native delivery binding')
+    if 'verified_by_mirror' not in delivery:
+        return primary, None
+    need(moved and isinstance(delivery.get('sha256'), str) and re.fullmatch('[a-f0-9]{64}', delivery['sha256'])
+         and all(host in ('mirror', 'mirror3') and re.fullmatch(
+             r'assets/paper-reviews/(?:[a-zA-Z0-9_-][a-zA-Z0-9._-]*/)+[a-zA-Z0-9_-][a-zA-Z0-9._-]*\.png',
+             canonical(path)) for path, host in moved.items()),
+         'Only bound original paper figures can be verified on a mirror')
+    mirror_keys = {path.casefold() for path in moved}
+    need(len(mirror_keys) == len(moved) and mirror_keys.isdisjoint(path.casefold() for path in built),
+         'A mirror intake path overlaps the Site or another mirror path')
+    # Includes the native intake-pins digest, ordered primary paths and exact
+    # mirror destinations. Do not accept a path or host swap of the same size.
+    scope = json.dumps([delivery, paths], ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+    return primary, digest(scope.encode())
+
+
 def release_paths(args, manifest):
     """Derive S1 scope from the actual staged and ordinarily verified release."""
     need(args.phase == 'published', 'S1 is published-only')
@@ -815,7 +861,13 @@ def release_paths(args, manifest):
              'Recovery paths not ordinarily verified')
     else:
         need(args.recovery_receipt is None, 'Unbound recovery scope receipt')
-    required = changed | recovery
+    # Compact intake has its own exact native delivery list, including
+    # unchanged bytes from an earlier Site commit that Pages never served.
+    # They are not in git's changed list but still need both live checks.
+    intake, partition = compact_intake_scope(stage, built)
+    need(partition == live.get('compact_intake_partition_sha256'),
+         'Compact intake partition differs from anonymous verification')
+    required = changed | recovery | intake
     checked = live['checked_changed_files']
     need(required and len(checked) == len(required) and set(checked) == required, 'S1 scope differs from ordinary exact-byte scope')
     return sorted(required)
